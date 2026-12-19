@@ -144,6 +144,8 @@ Options:
   --detail <level>  export granularity: raw | sessions | daily (default raw)
   --anonymize       export: replace project paths with a hash id + generic name
   --tokens          Also report token usage and a per-model breakdown
+  --tools           Also report tool calls and a per-tool breakdown
+  --skills          Also report which skills were used, and when
 ```
 
 ### Examples
@@ -180,6 +182,14 @@ clockwork claude ~/dev/myproject --since 2026-07-01 --until 2026-07-05
 # Token and model usage, alongside the timings
 clockwork claude all --tokens
 clockwork both today --tokens
+
+# Which tools the assistant used, and how often they failed
+clockwork claude week --tools
+
+# Which skills were used, how often, and when
+clockwork claude all --skills
+clockwork codex all --skills
+clockwork both week --skills --json
 
 # Machine-readable output — pipe into jq, a spreadsheet, or a dashboard
 clockwork codex all --json | jq '.projects[] | {project, minutes}'
@@ -267,6 +277,63 @@ you read the logs naively:
 What it can't tell you is cost — the logs carry no prices, and subscription
 usage isn't billed per token anyway.
 
+### Tool calls (`--tools`)
+
+A tool call is the assistant asking for something to be done: read a file, run
+a command, edit some code. `--tools` adds a call count and a per-tool breakdown
+to any analysis command or export, and combines with `--tokens`.
+
+```
+  TOOL                                             CALLS    ERRORS   SHARE
+--------------------------------------------------------------------------
+  Bash                                               412        18   58.9%
+  Read                                               203         2   29.0%
+  Edit                                                85         1   12.1%
+--------------------------------------------------------------------------
+  TOTAL                                              700        21
+```
+
+With `--json`, the same numbers appear as a `tools` block per project, per day
+(single project, `today`, `week`), and in the totals.
+
+- **Claude** calls are deduplicated on their id, since a resumed session replays
+  earlier messages. Subagent calls are included. Errors are results flagged
+  `is_error`, which includes calls you declined.
+- **Codex** doesn't flag failed results consistently, so its errors are unknown:
+  `-` in tables, `null` in JSON. With `both`, error totals cover Claude only.
+  Newer Codex versions run most work through a single `exec` tool, so its
+  breakdown is coarser than Claude's.
+
+### Skills (`--skills`)
+
+`--skills` shows how often each skill was used, who started it, and the first
+and last dates of use. It combines with `--tokens` and `--tools`. For example,
+`clockwork both all --skills` shows separate columns for each assistant.
+
+```
+  SKILL                             USES  CLAUDE  CODEX~   YOU  FIRST       LAST
+----------------------------------------------------------------------------------------
+  humanizer                           12       5       3     4  2026-08-02  2026-12-04
+  graphify                             6       2       0     4  2026-07-10  2026-07-24
+----------------------------------------------------------------------------------------
+  TOTAL                               18       7       3     8
+```
+
+- Dates are UTC. With `--json`, a `skills` block appears per project, per day
+  (single project, `today`, `week`), and in the totals. Each skill has a
+  `by_user` count plus `by_claude`, `by_codex`, or both, depending on the report.
+- **Claude** counts successful `Skill` calls and slash commands. Custom slash
+  commands count as skills. Built-ins such as `/clear` and `/model` are left out.
+- **Codex** counts an explicit request when the rollout contains a structured
+  `<skill>` message. A plain mention or an entry in the available skills list
+  doesn't count. Clockwork counts each skill once per turn, giving explicit
+  requests priority over automatic reads. It uses the lowercase skill name
+  without the plugin prefix, so plugins with the same skill name share a row.
+- **Automatic Codex uses are estimates**, marked `CODEX~` in the table. Clockwork matches shell reads of
+  `SKILL.md` to tool results containing the corresponding skill name in the
+  file header. A read can be for inspection. Truncated results, other ways of
+  loading skills, or reuse of instructions from an earlier turn can go undetected.
+
 ## Exporting for external tools
 
 `clockwork <provider> export` writes a single **self-describing, versioned**
@@ -300,7 +367,9 @@ one below, so a consumer can start with the aggregates and drill down:
 **Privacy.** Paths are included by default (it's your own data). `--anonymize`
 drops the `path`, renames projects to `project-N`, and keeps only a stable
 hash `id` — so an uploaded file leaks nothing identifying while still letting a
-tool tell projects apart across exports.
+tool tell projects apart across exports. With `--tools`, tool names are kept as
+they are, and MCP tool names include the name of their server. With `--skills`,
+skill names are kept too.
 
 ### Provider attribution
 
@@ -331,6 +400,8 @@ for a combined view, so nothing is lost either way.
   "detail": "raw",           // raw | sessions | daily
   "anonymized": false,
   "tokens": false,           // true when --tokens was given (adds the fields below)
+  "tools": false,            // true when --tools was given
+  "skills": false,           // true when --skills was given
   "daily_tz": "UTC",         // the "daily" buckets use UTC calendar dates
   "since": null,             // ISO bound if --since was given, else null
   "until": null,
@@ -361,6 +432,24 @@ for a combined view, so nothing is lost either way.
           { "model": "claude-opus-4-8", "responses": 238, "input": 30046,
             "output": 177141, "cache_read": 13207329, "cache_write": 352749,
             "reasoning": 0, "total": 13767265 }
+        ]
+      },
+      // every "tools" block appears only with --tools: also on each day,
+      // each by_provider entry, and the grand totals
+      "tools": {
+        "calls": 700,
+        "errors": 21,        // null when unknown (Codex)
+        "by_tool": [         // most used first
+          { "tool": "Bash", "calls": 412, "errors": 18 }
+        ]
+      },
+      // every "skills" block appears only with --skills, in the same places
+      // Codex projects use by_codex, combined totals include both counters
+      "skills": {
+        "uses": 6,
+        "by_skill": [        // most used first
+          { "skill": "graphify", "uses": 6, "by_claude": 2, "by_user": 4,
+            "first": 1783711981, "last": 1784934793 }  // ISO strings in --json
         ]
       },
       "sessions": [ { "start": 1780521570, "end": 1780521830,
@@ -395,7 +484,8 @@ the consumer picks the display timezone. The `schema` field is the version
 contract — `clockwork/v2` was a breaking bump over `v1` (provider moved to the
 project level), so tools should guard on it. `clockwork/v3` is **additive
 only**: it adds the `tokens` flag and the `tokens` blocks described above, and a
-v2 consumer reads a v3 bundle unchanged.
+v2 consumer reads a v3 bundle unchanged. The `tools` and `skills` flags and
+blocks were added later on the same terms, without a version bump.
 
 The per-day `tokens` buckets sum to the project's `tokens`, project totals sum
 to `totals.by_provider`, and those sum to `totals.tokens` — at every level, and
