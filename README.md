@@ -146,6 +146,11 @@ Options:
   --tokens          Also report token usage and a per-model breakdown
   --tools           Also report tool calls and a per-tool breakdown
   --skills          Also report which skills were used, and when
+  --files           Also report files edited and lines added/deleted
+  --context         Also report context size per response and compactions
+  --latency         Also report turn duration and time to first response
+  --agents          Also report subagent spawns by type (Claude only)
+  --all             Turn on every report above (tokens through agents)
 ```
 
 ### Examples
@@ -190,6 +195,15 @@ clockwork claude week --tools
 clockwork claude all --skills
 clockwork codex all --skills
 clockwork both week --skills --json
+
+# Files edited, context size, turn latency and subagents
+clockwork claude ~/code/myproject --files
+clockwork both week --latency --context
+clockwork claude all --agents
+
+# Every report at once
+clockwork both all --all
+clockwork both export --all > clockwork.json
 
 # Machine-readable output — pipe into jq, a spreadsheet, or a dashboard
 clockwork codex all --json | jq '.projects[] | {project, minutes}'
@@ -299,6 +313,9 @@ With `--json`, the same numbers appear as a `tools` block per project, per day
 - **Claude** calls are deduplicated on their id, since a resumed session replays
   earlier messages. Subagent calls are included. Errors are results flagged
   `is_error`, which includes calls you declined.
+- **Retries** are calls to the same tool right after a failed one, within one
+  log. They show up in the summary line and as `retries` in JSON (per tool and
+  in total). Codex doesn't flag failures, so its retries are `null`.
 - **Codex** doesn't flag failed results consistently, so its errors are unknown:
   `-` in tables, `null` in JSON. With `both`, error totals cover Claude only.
   Newer Codex versions run most work through a single `exec` tool, so its
@@ -333,6 +350,54 @@ and last dates of use. It combines with `--tokens` and `--tools`. For example,
   `SKILL.md` to tool results containing the corresponding skill name in the
   file header. A read can be for inspection. Truncated results, other ways of
   loading skills, or reuse of instructions from an earlier turn can go undetected.
+
+### Files, context, latency and agents
+
+Four more opt-in reports work like `--tools`: each adds a line to the summary,
+a block of the same name in `--json` (per project, per day, and in the totals),
+and combines with every other flag. `--all` turns all of them on, together with
+`--tokens`, `--tools` and `--skills`.
+
+```
+  Files   : 935 files · 3,411 edits · +83,977 / -83,569 lines
+  Context : peak 559.0k · mean 109.9k tokens per response · 96% peak of window (Codex only) · 48 compactions (2 auto)
+  Latency : 2,599 turns · median 38s · p90 4m 03s · first response median 5.0s
+  Agents  : 30 spawns · 0 errors · 0 nested · 21.5M tokens (Claude only)
+```
+
+- **`--files`** counts the files the assistant edited and the lines it added
+  and deleted. Claude: successful Edit/Write results, from the diff Claude Code
+  logs with each one (a new file counts its whole content), and NotebookEdit
+  cells, diffed old against new. Codex: `FileChange`
+  items, which only newer rollouts write. Edits made through the shell
+  (`sed -i`, a script, `git checkout`) are invisible to both, so read the
+  numbers as a lower bound. A single project also gets a table of its most
+  edited files. In JSON, only a project's `files` block lists them
+  (`by_file`), with paths relative to the project.
+- **`--context`** shows how full the context was. For every main-thread
+  response it takes the prompt size (input plus cache reads and writes), and
+  reports the mean and peak. Codex logs the window size, so its responses also
+  get a utilization ratio. Claude doesn't, so its utilization is `null`.
+  Subagents have their own context, so their responses are left out: Claude
+  subagent logs and Codex subagent rollouts alike. Compactions come from
+  Claude's `compact_boundary` records, which say whether they were automatic
+  or manual, and Codex's `compacted` records, which don't (`unknown`).
+- **`--latency`** reports turn length (from the prompt to the end of the turn)
+  and time to first response, as p50, p90, mean and max in seconds. Claude:
+  `turn_duration` records, which newer versions write, and the time from each
+  message you sent to the first assistant record after it. Codex:
+  `task_complete` events, which carry both numbers. Main thread only, like
+  `--context`. A turn is dated by when it started, so `--since`/`--until` and
+  the daily buckets put a turn that runs past midnight on the day it began.
+- **Codex forks and subagents** begin their rollout with a copy of the
+  parent's turns. The copies keep the parent's turn ids, so a turn already
+  seen in another rollout adds nothing to these four reports, and edits and
+  turns are also deduplicated across rollouts on their own ids.
+- **`--agents`** counts subagent spawns (`Task`/`Agent` calls) by
+  `subagent_type`, the ones that failed, and the ones a subagent started
+  (`nested`). Each subagent log also counts as a run, with its type, depth and
+  the tokens it used, read from the meta file beside it. Claude only: Codex
+  reports `null`.
 
 ## Exporting for external tools
 
@@ -402,6 +467,10 @@ for a combined view, so nothing is lost either way.
   "tokens": false,           // true when --tokens was given (adds the fields below)
   "tools": false,            // true when --tools was given
   "skills": false,           // true when --skills was given
+  "files": false,            // true when --files was given (and so on below)
+  "context": false,
+  "latency": false,
+  "agents": false,
   "daily_tz": "UTC",         // the "daily" buckets use UTC calendar dates
   "since": null,             // ISO bound if --since was given, else null
   "until": null,
@@ -452,6 +521,38 @@ for a combined view, so nothing is lost either way.
             "first": 1783711981, "last": 1784934793 }  // ISO strings in --json
         ]
       },
+      // "files", "context", "latency" and "agents" blocks appear with their
+      // flag, in the same places as "tools". Only a project's "files" block
+      // has "by_file"; --anonymize hashes its paths and keeps the extension.
+      "files": {
+        "files": 2, "edits": 14, "lines_added": 973, "lines_deleted": 10,
+        "by_file": [         // most edits first
+          { "path": "src/app.py", "edits": 13, "lines_added": 614,
+            "lines_deleted": 10 }
+        ]
+      },
+      "context": {
+        "responses": 412, "mean_tokens": 119800, "peak_tokens": 183600,
+        "window": null,            // max window seen; Codex only
+        "mean_utilization": null,  // share of the window, where known
+        "peak_utilization": null,
+        "compactions": 1, "auto": 1, "manual": 0,
+        "unknown": 0               // trigger not logged (Codex)
+      },
+      "latency": {           // seconds; a stats block is null with no samples
+        "turns": 12,
+        "turn_seconds": { "p50": 19.0, "p90": 130.0, "mean": 41.2, "max": 310.5 },
+        "responses": 13,
+        "first_response_seconds": { "p50": 1.6, "p90": 4.0, "mean": 2.1, "max": 6.3 }
+      },
+      "agents": {            // every count is null for Codex
+        "spawns": 30, "errors": 0, "nested": 0, "runs": 30,
+        "tokens": 21500000, "max_depth": 1,
+        "by_type": [
+          { "type": "Explore", "spawns": 17, "errors": 0, "runs": 17,
+            "tokens": 15400000 }
+        ]
+      },
       "sessions": [ { "start": 1780521570, "end": 1780521830,
                       "minutes": 4.34, "prompts": 27,
                       "human_prompts": 4 } ],               // detail >= sessions
@@ -485,7 +586,14 @@ contract — `clockwork/v2` was a breaking bump over `v1` (provider moved to the
 project level), so tools should guard on it. `clockwork/v3` is **additive
 only**: it adds the `tokens` flag and the `tokens` blocks described above, and a
 v2 consumer reads a v3 bundle unchanged. The `tools` and `skills` flags and
-blocks were added later on the same terms, without a version bump.
+blocks were added later on the same terms, without a version bump, and so
+were `files`, `context`, `latency`, `agents`, and the `retries` count inside
+`tools`.
+
+Counts in the extra blocks (`edits`, `lines_*`, `compactions`, `turns`,
+`spawns`, `runs`, `tokens`) sum from days to projects to totals. Means,
+percentiles, peaks and the distinct `files` count don't, so recompute those
+rather than adding them up.
 
 The per-day `tokens` buckets sum to the project's `tokens`, project totals sum
 to `totals.by_provider`, and those sum to `totals.tokens` — at every level, and

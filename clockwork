@@ -30,6 +30,11 @@ Options:
   --tokens          Also report token usage and a per-model breakdown
   --tools           Also report tool calls and a per-tool breakdown
   --skills          Also report which skills were used, and when
+  --files           Also report files edited and lines added/deleted
+  --context         Also report context size per response and compactions
+  --latency         Also report turn duration and time to first response
+  --agents          Also report subagent spawns by type (Claude only)
+  --all             Turn on every report above (tokens through agents)
 
 Examples:
   clockwork claude ~/code/myproject
@@ -47,6 +52,9 @@ Examples:
   clockwork claude week --tools
   clockwork claude all --skills
   clockwork both all --skills
+  clockwork claude ~/code/myproject --files
+  clockwork both week --latency --context
+  clockwork both export --all > clockwork.json
   clockwork claude all --since 7d
   clockwork claude ~/code/myproject --since 2026-07-01 --until 2026-07-05
   clockwork claude list
@@ -83,6 +91,35 @@ Skills (--skills):
            command. Custom slash commands are logged the same way and count too.
   codex  → explicit skill loads plus inferred SKILL.md reads, counted once
            per skill per turn. Automatic use is an estimate.
+
+Retries (part of --tools):
+  claude → a call to the same tool right after a failed one, in one log.
+  codex  → unknown, since failures aren't flagged.
+
+Files (--files):
+  claude → successful Edit/Write results: `toolUseResult.filePath` and the
+           +/- lines of its structuredPatch (a new file counts its content).
+           NotebookEdit cells are diffed old against new source.
+  codex  → `FileChange` items (newer rollouts only), from their diffs.
+  Edits made through the shell (sed -i, scripts) are invisible to both.
+
+Context (--context):
+  claude → input + cache tokens of each main-thread response, and
+           `compact_boundary` records. The window size isn't logged, so
+           utilization is reported for Codex only.
+  codex  → last_token_usage input against model_context_window, and
+           `compacted` records (trigger unknown). Subagents are left out.
+
+Latency (--latency):
+  claude → `turn_duration` records, and the time from each human prompt to
+           the first assistant record after it.
+  codex  → `task_complete` events (duration_ms, time_to_first_token_ms).
+  Main thread only. A turn is dated by when it started.
+
+Agents (--agents):
+  claude → `Task`/`Agent` tool calls by subagent_type, plus each subagent
+           log's type, depth and tokens from its meta file.
+  codex  → not reported.
 """
 
 import sys
@@ -91,7 +128,9 @@ import os
 import re
 import glob
 import bisect
+import difflib
 import hashlib
+import math
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 
@@ -252,11 +291,15 @@ def summarize_tools(calls):
     """Aggregate tool calls into totals plus a per-tool breakdown.
 
     `errors` is None when no call in the group could report one, so "unknown"
-    never reads as "no failures".
+    never reads as "no failures". `retries` counts calls that repeat the tool
+    of a failed call right before them (`_mark_retries`), and is None on the
+    same terms.
     """
     def tally(group):
         known = [c["error"] for c in group if c["error"] is not None]
-        return {"calls": len(group), "errors": sum(known) if known else None}
+        retries = [c["retry"] for c in group if c.get("retry") is not None]
+        return {"calls": len(group), "errors": sum(known) if known else None,
+                "retries": sum(retries) if retries else None}
 
     per_tool = defaultdict(list)
     for call in calls:
@@ -270,6 +313,20 @@ def summarize_tools(calls):
     by_tool.sort(key=lambda t: (-t["calls"], t["tool"]))
     summary["by_tool"] = by_tool
     return summary
+
+
+def _mark_retries(calls):
+    """Flag each call that repeats the tool of a failed call just before it.
+
+    `calls` are one log's calls in the order they were made, so a retry is
+    the model trying the same tool again after it failed. Only Claude reports
+    failures, so only Claude calls are marked; Codex calls carry no flag.
+    """
+    prev = None
+    for call in calls:
+        call["retry"] = bool(prev is not None and prev["error"]
+                             and prev["name"] == call["name"])
+        prev = call
 
 
 def tools_by_day(calls):
@@ -321,6 +378,328 @@ def skills_by_day(uses, stamp=None, provider=None):
         daily[use["ts"].date()].append(use)
     return {day: summarize_skills(group, stamp, provider)
             for day, group in daily.items()}
+
+
+# --------------------------------------------------------------------------- #
+# Extra reports  (--files, --context, --latency, --agents)
+# --------------------------------------------------------------------------- #
+#
+# Each report is a list of records that carry at least "ts", collected by the
+# scanners in the same pass as everything else, and only when asked for.
+# `EXTRAS` maps a report's name to its summarizer and text helpers, so all four
+# share one path through the views instead of a parameter each:
+#
+#   files    {"ts", "path", "added", "deleted"}            one per file edited
+#   context  {"ts", "kind": "response", "tokens", "window"}  main thread only
+#            {"ts", "kind": "compaction", "trigger", "pre_tokens"}
+#   latency  {"ts", "turn", "first"}       seconds; either one may be None
+#   agents   {"ts", "kind": "spawn", "type", "error", "nested"}
+#            {"ts", "kind": "run", "type", "tokens", "depth"}
+#
+# Summarizers take the records and a context dict: `provider`, plus for files
+# `root` (paths under it are shown relative), `anonymize`, and `by_file`
+# (whether to list files; project level only, since paths from different
+# projects can't be told apart once they are made relative).
+
+EXTRA_NAMES = ("files", "context", "latency", "agents")
+
+
+def _count_lines(text):
+    if not isinstance(text, str) or not text:
+        return 0
+    return text.count("\n") + (0 if text.endswith("\n") else 1)
+
+
+def _diff_counts(lines, in_hunk=False):
+    """(added, deleted) from unified-diff lines.
+
+    File headers (`--- a/x`, `+++ b/x`) come before the first `@@` and are
+    skipped. Claude's structuredPatch hunks carry no headers, so its lines are
+    read with `in_hunk` set.
+    """
+    added = deleted = 0
+    for line in lines:
+        if not isinstance(line, str):
+            continue
+        if line.startswith("@@"):
+            in_hunk = True
+        elif not in_hunk:
+            continue
+        elif line.startswith("+"):
+            added += 1
+        elif line.startswith("-"):
+            deleted += 1
+    return added, deleted
+
+
+def _file_label(path, root=None, anonymize=False):
+    """How a file is shown: relative to the project, or hashed when anonymized.
+
+    The hash keeps the extension, so a consumer can still group by language.
+    """
+    if anonymize:
+        ext = os.path.splitext(path)[1][:12]
+        return hashlib.sha1(path.encode("utf-8")).hexdigest()[:8] + ext
+    if root:
+        root = root.rstrip("/\\")
+        for sep in ("/", "\\"):
+            if path.startswith(root + sep):
+                return path[len(root) + 1:]
+    return path
+
+
+def summarize_files(records, ctx=None):
+    """Edits and changed lines, with a per-file list when `by_file` is set."""
+    ctx = ctx or {}
+    per_file = {}
+    for r in records:
+        rec = per_file.setdefault(r["path"], [0, 0, 0])
+        rec[0] += 1
+        rec[1] += r["added"]
+        rec[2] += r["deleted"]
+    summary = {
+        "files": len(per_file),
+        "edits": len(records),
+        "lines_added": sum(r["added"] for r in records),
+        "lines_deleted": sum(r["deleted"] for r in records),
+    }
+    if ctx.get("by_file"):
+        rows = [{"path": _file_label(path, ctx.get("root"), ctx.get("anonymize")),
+                 "edits": edits, "lines_added": added, "lines_deleted": deleted}
+                for path, (edits, added, deleted) in per_file.items()]
+        rows.sort(key=lambda f: (-f["edits"],
+                                 -(f["lines_added"] + f["lines_deleted"]),
+                                 f["path"]))
+        summary["by_file"] = rows
+    return summary
+
+
+def summarize_context(records, ctx=None):
+    """Context size per response, and compactions.
+
+    Utilization needs the window size, which only Codex logs. It is computed
+    over the responses that carry one and is None when none do.
+    """
+    responses = [r for r in records if r["kind"] == "response"]
+    compactions = [r for r in records if r["kind"] == "compaction"]
+    known = [r for r in responses if r.get("window")]
+    ratios = [r["tokens"] / r["window"] for r in known]
+    sizes = [r["tokens"] for r in responses]
+    return {
+        "responses": len(responses),
+        "mean_tokens": round(sum(sizes) / len(sizes)) if sizes else None,
+        "peak_tokens": max(sizes) if sizes else None,
+        "window": max(r["window"] for r in known) if known else None,
+        "mean_utilization": round(sum(ratios) / len(ratios), 3) if ratios else None,
+        "peak_utilization": round(max(ratios), 3) if ratios else None,
+        "compactions": len(compactions),
+        "auto": sum(1 for r in compactions if r.get("trigger") == "auto"),
+        "manual": sum(1 for r in compactions if r.get("trigger") == "manual"),
+        # Codex doesn't say what started a compaction.
+        "unknown": sum(1 for r in compactions
+                       if r.get("trigger") not in ("auto", "manual")),
+    }
+
+
+def _stats(values):
+    """Nearest-rank p50/p90 plus mean and max, in seconds, or None."""
+    if not values:
+        return None
+    values = sorted(values)
+
+    def rank(p):
+        return values[max(0, math.ceil(p * len(values)) - 1)]
+    return {"p50": round(rank(0.5), 1), "p90": round(rank(0.9), 1),
+            "mean": round(sum(values) / len(values), 1),
+            "max": round(values[-1], 1)}
+
+
+def summarize_latency(records, ctx=None):
+    """Turn duration and time to first response, as distributions."""
+    turns = [r["turn"] for r in records if r.get("turn") is not None]
+    first = [r["first"] for r in records if r.get("first") is not None]
+    return {"turns": len(turns), "turn_seconds": _stats(turns),
+            "responses": len(first), "first_response_seconds": _stats(first)}
+
+
+def summarize_agents(records, ctx=None):
+    """Subagent spawns and the transcripts they left, by agent type.
+
+    Only Claude logs subagents in a form clockwork reads, so a Codex-only
+    summary reports None rather than zero.
+    """
+    if (ctx or {}).get("provider") == "codex":
+        return {"spawns": None, "errors": None, "nested": None, "runs": None,
+                "tokens": None, "max_depth": None, "by_type": []}
+    spawns = [r for r in records if r["kind"] == "spawn"]
+    runs = [r for r in records if r["kind"] == "run"]
+    per_type = defaultdict(lambda: {"spawns": 0, "errors": 0, "runs": 0,
+                                    "tokens": 0})
+    for s in spawns:
+        per_type[s["type"]]["spawns"] += 1
+        per_type[s["type"]]["errors"] += int(s["error"])
+    for r in runs:
+        per_type[r["type"]]["runs"] += 1
+        per_type[r["type"]]["tokens"] += r["tokens"]
+    by_type = [dict(type=name, **counts) for name, counts in per_type.items()]
+    by_type.sort(key=lambda t: (-t["spawns"], -t["runs"], t["type"]))
+    return {
+        "spawns": len(spawns),
+        "errors": sum(int(s["error"]) for s in spawns),
+        "nested": sum(int(s["nested"]) for s in spawns),
+        "runs": len(runs),
+        "tokens": sum(r["tokens"] for r in runs),
+        "max_depth": max((r["depth"] for r in runs), default=0),
+        "by_type": by_type,
+    }
+
+
+class _DayBuckets(dict):
+    """Per-day summaries of one extra report; `empty` stands in for a day
+    with no records."""
+
+    def __init__(self, items, empty):
+        super().__init__(items)
+        self.empty = empty
+
+
+def extra_by_day(name, records, ctx):
+    """Bucket one extra report's records into per-day (UTC) summaries."""
+    summarize = EXTRAS[name]["summarize"]
+    ctx = dict(ctx, by_file=False)
+    daily = defaultdict(list)
+    for r in records:
+        daily[r["ts"].date()].append(r)
+    return _DayBuckets({day: summarize(group, ctx) for day, group in daily.items()},
+                       summarize([], ctx))
+
+
+def _fmt_seconds(sec):
+    if sec is None:
+        return "-"
+    if sec < 60:
+        return f"{sec:.0f}s" if sec >= 10 else f"{sec:.1f}s"
+    if sec < 3600:
+        return f"{int(sec) // 60}m {int(sec) % 60:02d}s"
+    return fmt_duration(sec / 60)
+
+
+def _fmt_files_line(s, provider):
+    return (f"{s['files']:,} files · {s['edits']:,} edits · "
+            f"+{s['lines_added']:,} / -{s['lines_deleted']:,} lines")
+
+
+def _fmt_context_line(s, provider):
+    if not s["responses"] and not s["compactions"]:
+        return "no data"
+    parts = []
+    if s["responses"]:
+        parts.append(f"peak {fmt_tokens(s['peak_tokens'])} · mean "
+                     f"{fmt_tokens(s['mean_tokens'])} tokens per response")
+    if s["peak_utilization"] is not None:
+        note = " (Codex only)" if provider == "both" else ""
+        parts.append(f"{s['peak_utilization']:.0%} peak of window{note}")
+    noun = "compaction" if s["compactions"] == 1 else "compactions"
+    triggers = [f"{s[k]:,} {k}" for k in ("auto", "manual", "unknown") if s[k]]
+    if triggers == [f"{s['unknown']:,} unknown"]:
+        triggers = ["trigger unknown"]
+    parts.append(f"{s['compactions']:,} {noun}"
+                 + (f" ({', '.join(triggers)})" if triggers else ""))
+    return " · ".join(parts)
+
+
+def _fmt_latency_line(s, provider):
+    if not s["turns"] and not s["responses"]:
+        return "no data"
+    parts = []
+    if s["turns"]:
+        t = s["turn_seconds"]
+        parts.append(f"{s['turns']:,} turns · median {_fmt_seconds(t['p50'])} · "
+                     f"p90 {_fmt_seconds(t['p90'])}")
+    if s["responses"]:
+        parts.append("first response median "
+                     f"{_fmt_seconds(s['first_response_seconds']['p50'])}")
+    return " · ".join(parts)
+
+
+def _fmt_agents_line(s, provider):
+    if s["spawns"] is None:
+        return "not reported by Codex"
+    note = " (Claude only)" if provider == "both" else ""
+    errors = "error" if s["errors"] == 1 else "errors"
+    return (f"{s['spawns']:,} spawns · {s['errors']:,} {errors} · "
+            f"{s['nested']:,} nested · {fmt_tokens(s['tokens'])} tokens{note}")
+
+
+FILE_TABLE_WIDTH = 80
+FILE_TABLE_ROWS = 15
+
+
+def _print_files_table(s, provider):
+    """Most edited files, when the summary lists them."""
+    rows = s.get("by_file")
+    if not rows:
+        return
+    print(f"\n  {'FILE':<48} {'EDITS':>7} {'ADDED':>9} {'DELETED':>9}")
+    print("-" * FILE_TABLE_WIDTH)
+    for f in rows[:FILE_TABLE_ROWS]:
+        name = f["path"]
+        if len(name) > 47:
+            name = "…" + name[-46:]
+        print(f"  {name:<48} {f['edits']:>7,} {f['lines_added']:>9,} "
+              f"{f['lines_deleted']:>9,}")
+    if len(rows) > FILE_TABLE_ROWS:
+        print(f"  … {len(rows) - FILE_TABLE_ROWS} more (see --json)")
+    print("-" * FILE_TABLE_WIDTH)
+    print(f"  {'TOTAL':<48} {s['edits']:>7,} {s['lines_added']:>9,} "
+          f"{s['lines_deleted']:>9,}")
+
+
+def _print_agents_table(s, provider):
+    """Subagent spawns and runs per agent type."""
+    if not s["by_type"]:
+        return
+    print(f"\n  {'AGENT TYPE':<36} {'SPAWNS':>7} {'ERRORS':>7} {'RUNS':>6} "
+          f"{'TOKENS':>9}")
+    print("-" * 74)
+    for t in s["by_type"]:
+        name = t["type"]
+        if len(name) > 35:
+            name = "…" + name[-34:]
+        print(f"  {name:<36} {t['spawns']:>7,} {t['errors']:>7,} "
+              f"{t['runs']:>6,} {fmt_tokens(t['tokens']):>9}")
+    print("-" * 74)
+    print(f"  {'TOTAL':<36} {s['spawns']:>7,} {s['errors']:>7,} "
+          f"{s['runs']:>6,} {fmt_tokens(s['tokens']):>9}")
+
+
+EXTRAS = {
+    "files": {"label": "Files", "summarize": summarize_files,
+              "line": _fmt_files_line, "table": _print_files_table},
+    "context": {"label": "Context", "summarize": summarize_context,
+                "line": _fmt_context_line, "table": None},
+    "latency": {"label": "Latency", "summarize": summarize_latency,
+                "line": _fmt_latency_line, "table": None},
+    "agents": {"label": "Agents", "summarize": summarize_agents,
+               "line": _fmt_agents_line, "table": _print_agents_table},
+}
+
+
+def _summarize_extras(found, ctx):
+    return {name: EXTRAS[name]["summarize"](records, ctx)
+            for name, records in found.items()}
+
+
+def _print_extra_lines(summaries, provider, width=8):
+    for name, summary in summaries.items():
+        label = EXTRAS[name]["label"]
+        print(f"  {label:<{width}}: {EXTRAS[name]['line'](summary, provider)}")
+
+
+def _print_extra_tables(summaries, provider):
+    for name, summary in summaries.items():
+        if EXTRAS[name]["table"]:
+            EXTRAS[name]["table"](summary, provider)
 
 
 def _filter_events(events, since, until):
@@ -545,6 +924,132 @@ def _claude_token_event(record, dt, seen):
     return event
 
 
+def _claude_collect_edit(record, dt, out, seen):
+    """Add the file a successful Edit/Write/NotebookEdit result changed,
+    with line counts.
+
+    Claude Code puts the outcome of a file tool on the result record as
+    `toolUseResult`: `filePath` plus a `structuredPatch` of diff hunks. A new
+    file written whole has an empty patch and its text in `content`.
+    NotebookEdit reports `notebook_path` with the cell's `old_source` and
+    `new_source` instead, so its lines come from diffing the two. Failed
+    calls carry a plain string there instead, so they never match. Results
+    are deduplicated on their tool-use id, for resumed sessions.
+    """
+    result = record.get("toolUseResult")
+    if dt is None or not isinstance(result, dict):
+        return
+    path = result.get("filePath")
+    notebook = not isinstance(path, str)
+    if notebook:
+        path = result.get("notebook_path")
+        if not isinstance(path, str) or result.get("error"):
+            return
+    key = record.get("uuid")
+    content = (record.get("message") or {}).get("content")
+    for block in content if isinstance(content, list) else []:
+        if isinstance(block, dict) and block.get("type") == "tool_result":
+            if block.get("is_error"):
+                return
+            key = block.get("tool_use_id") or key
+            break
+    if key is not None:
+        if key in seen:
+            return
+        seen.add(key)
+    added = deleted = 0
+    patch = result.get("structuredPatch")
+    if notebook:
+        added, deleted = _source_diff(result.get("old_source"),
+                                      result.get("new_source"))
+    elif isinstance(patch, list) and patch:
+        for hunk in patch:
+            if isinstance(hunk, dict) and isinstance(hunk.get("lines"), list):
+                a, d = _diff_counts(hunk["lines"], in_hunk=True)
+                added += a
+                deleted += d
+    elif result.get("type") == "create":
+        added = _count_lines(result.get("content"))
+    out.append({"ts": dt, "path": path, "added": added, "deleted": deleted})
+
+
+def _source_diff(old, new):
+    """(added, deleted) lines between two texts, as a unified diff counts them."""
+    old = old.splitlines() if isinstance(old, str) else []
+    new = new.splitlines() if isinstance(new, str) else []
+    return _diff_counts(difflib.unified_diff(old, new, lineterm=""))
+
+
+# Tools that start a subagent: `Task` in older Claude Code, `Agent` in newer.
+_CLAUDE_AGENT_TOOLS = ("Task", "Agent")
+
+
+def _claude_collect_spawns(record, dt, out, seen, nested):
+    """Add the subagents a record starts, and mark the ones that failed."""
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    for block in content if isinstance(content, list) else []:
+        if not isinstance(block, dict):
+            continue
+        if (block.get("type") == "tool_use"
+                and block.get("name") in _CLAUDE_AGENT_TOOLS):
+            uid = block.get("id")
+            if dt is None or (uid is not None and uid in seen):
+                continue
+            kind = (block.get("input") or {}).get("subagent_type")
+            spawn = {"ts": dt, "kind": "spawn",
+                     "type": str(kind or "general-purpose"),
+                     "error": False, "nested": nested}
+            out.append(spawn)
+            if uid is not None:
+                seen[uid] = spawn
+        elif block.get("type") == "tool_result" and block.get("is_error"):
+            spawn = seen.get(block.get("tool_use_id"))
+            if spawn is not None:
+                spawn["error"] = True
+
+
+def _claude_collect_system(record, dt, context, latency, seen):
+    """Read compactions and turn durations from `system` records.
+
+    `compact_boundary` marks a compaction, with its trigger and the context
+    size before it. `turn_duration` is written when a turn ends and gives its
+    length; the sample is dated by when the turn started, like the
+    first-response samples, so a turn that runs past midnight stays on the
+    day it began. Both are deduplicated on record uuid.
+    """
+    subtype = record.get("subtype")
+    uid = record.get("uuid")
+    if dt is None or (uid is not None and uid in seen):
+        return
+    if subtype == "compact_boundary" and context is not None:
+        meta = record.get("compactMetadata") or {}
+        context.append({"ts": dt, "kind": "compaction",
+                        "trigger": meta.get("trigger"),
+                        "pre_tokens": meta.get("preTokens")})
+    elif subtype == "turn_duration" and latency is not None:
+        ms = record.get("durationMs")
+        if not isinstance(ms, (int, float)) or ms < 0:
+            return
+        latency.append({"ts": dt - timedelta(milliseconds=ms),
+                        "turn": ms / 1000, "first": None})
+    else:
+        return
+    if uid is not None:
+        seen.add(uid)
+
+
+def _claude_agent_meta(path):
+    """The `agent-*.meta.json` Claude Code writes beside a subagent log."""
+    meta_path = re.sub(r"\.jsonl$", ".meta.json", path)
+    try:
+        with open(meta_path, encoding="utf-8") as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
 # Leading text of user-role records that Claude Code writes on the user's
 # behalf rather than from anything sent as a prompt: local slash-command
 # echoes and output (/model, /clear), `!` shell input and output, background
@@ -685,7 +1190,8 @@ def _claude_collect_skills(record, dt, skills, seen):
             seen[uid] = use
 
 
-def _claude_scan_files(files, subagent_files=(), tools=None, skills=None):
+def _claude_scan_files(files, subagent_files=(), tools=None, skills=None,
+                       extras=None):
     """Return (activity timestamps, token events, human prompt timestamps)
     from Claude .jsonl files.
 
@@ -705,8 +1211,21 @@ def _claude_scan_files(files, subagent_files=(), tools=None, skills=None):
     belongs).
 
     Tool calls are appended to the `tools` list when one is given, and skill
-    uses to the `skills` list.
+    uses to the `skills` list. `extras` maps the names of extra reports
+    (`EXTRAS`) to the lists their records go in:
+
+      files    edits from session and subagent logs alike
+      context  main-thread response sizes and compactions
+      latency  turn durations, and the time from each human prompt to the
+               first assistant record after it (main thread only)
+      agents   subagent spawns, plus one run per subagent log with its type
+               (from the log's meta file) and the tokens it used
     """
+    extras = extras or {}
+    files_out = extras.get("files")
+    context_out = extras.get("context")
+    latency_out = extras.get("latency")
+    agents_out = extras.get("agents")
     timestamps = []
     human = []
     events = []
@@ -714,9 +1233,16 @@ def _claude_scan_files(files, subagent_files=(), tools=None, skills=None):
     seen_prompts = set()
     seen_tools = {}
     seen_skills = {}
+    seen_edits = set()
+    seen_system = set()
+    seen_spawns = {}
     sources = [(f, True) for f in sorted(files)]
     sources += [(f, False) for f in sorted(subagent_files)]
     for f, is_session in sources:
+        first_call = len(tools) if tools is not None else 0
+        first_event = len(events)
+        file_start = None
+        pending = None  # the human prompt still waiting for a first response
         with open(f, encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
@@ -728,10 +1254,20 @@ def _claude_scan_files(files, subagent_files=(), tools=None, skills=None):
                     continue
                 role = d.get("role") or d.get("type", "")
                 dt = _parse_ts(d.get("timestamp"))
+                if file_start is None:
+                    file_start = dt
                 if tools is not None:
                     _claude_collect_tools(d, dt, tools, seen_tools)
                 if skills is not None:
                     _claude_collect_skills(d, dt, skills, seen_skills)
+                if files_out is not None:
+                    _claude_collect_edit(d, dt, files_out, seen_edits)
+                if agents_out is not None:
+                    _claude_collect_spawns(d, dt, agents_out, seen_spawns,
+                                           not is_session)
+                if is_session and role == "system":
+                    _claude_collect_system(d, dt, context_out, latency_out,
+                                           seen_system)
                 if dt and role in ("human", "user"):
                     if not is_session:
                         continue
@@ -741,10 +1277,37 @@ def _claude_scan_files(files, subagent_files=(), tools=None, skills=None):
                         if uid is None or uid not in seen_prompts:
                             seen_prompts.add(uid)
                             human.append(dt)
+                            if not d.get("isSidechain"):
+                                pending = dt
                 elif role == "assistant":
                     event = _claude_token_event(d, dt, seen)
                     if event:
                         events.append(event)
+                    model = (d.get("message") or {}).get("model")
+                    if (pending is not None and dt is not None and is_session
+                            and model and model != "<synthetic>"):
+                        if latency_out is not None:
+                            latency_out.append({
+                                "ts": pending, "turn": None,
+                                "first": max(0.0, (dt - pending).total_seconds())})
+                        pending = None
+        if tools is not None:
+            _mark_retries(tools[first_call:])
+        if is_session and context_out is not None:
+            for e in events[first_event:]:
+                context_out.append({
+                    "ts": e["ts"], "kind": "response",
+                    "tokens": e["input"] + e["cache_read"] + e["cache_write"],
+                    "window": None})
+        if not is_session and agents_out is not None and file_start:
+            meta = _claude_agent_meta(f)
+            agents_out.append({
+                "ts": file_start, "kind": "run",
+                "type": str(meta.get("agentType") or "unknown"),
+                "tokens": sum(e["input"] + e["output"] + e["cache_read"]
+                              + e["cache_write"] for e in events[first_event:]),
+                "depth": meta.get("spawnDepth") if isinstance(
+                    meta.get("spawnDepth"), int) else 1})
     return sorted(timestamps), events, sorted(human)
 
 
@@ -782,12 +1345,24 @@ def _claude_folder_cwd(folder, files):
     return _claude_folder_to_pretty(folder)
 
 
-def claude_scan_single(project_path, tools=None, skills=None):
+def claude_scan_single(project_path, tools=None, skills=None, extras=None):
     folder, files, subagents = _claude_resolve_files(project_path)
     if not files:
         return None, 0, [], [], []
-    ts, events, human = _claude_scan_files(files, subagents, tools, skills)
+    ts, events, human = _claude_scan_files(files, subagents, tools, skills,
+                                           extras)
     return folder, len(files), ts, events, human
+
+
+def _new_found(extras):
+    """Per-file (or per-folder) lists for each requested extra report."""
+    return None if extras is None else {name: [] for name in extras}
+
+
+def _keep_found(extras, label, found):
+    """File one folder's or rollout's extra records under its project."""
+    for name, records in (found or {}).items():
+        extras[name][label].extend(records)
 
 
 def claude_single(project_path):
@@ -795,13 +1370,15 @@ def claude_single(project_path):
     return folder, count, ts, human
 
 
-def claude_scan(tools=None, skills=None):
+def claude_scan(tools=None, skills=None, extras=None):
     result = []
     for folder in _claude_list_folders():
         files, subagents = _claude_session_files(os.path.join(CLAUDE_DIR, folder))
         calls = None if tools is None else []
         uses = None if skills is None else []
-        ts, events, human = _claude_scan_files(files, subagents, calls, uses)
+        found = _new_found(extras)
+        ts, events, human = _claude_scan_files(files, subagents, calls, uses,
+                                               found)
         if ts:
             label = _claude_folder_cwd(folder, files)
             result.append((label, ts, events, human))
@@ -809,6 +1386,7 @@ def claude_scan(tools=None, skills=None):
                 tools[label].extend(calls)
             if uses:
                 skills[label].extend(uses)
+            _keep_found(extras, label, found)
     return result
 
 
@@ -1059,7 +1637,82 @@ class _CodexSkills:
                     self.add(turn, name, dt, False)
 
 
-def _codex_scan_file(path, tools=None, skills=None):
+# Ids Codex generates as UUIDs are unique across rollouts, so they can be
+# deduplicated across files. Older rollouts number turns per file instead
+# (`rollout-1`, `rollout-2`), and those repeat in unrelated sessions.
+_CODEX_GLOBAL_ID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-")
+
+
+def _codex_first_sight(uid, seen, local):
+    """True the first time an id is seen: across every rollout for a UUID,
+    within this rollout (`local`) for a per-file id. A missing id is always
+    new, since there is nothing to match it on."""
+    if uid is None:
+        return True
+    store = seen if _CODEX_GLOBAL_ID.search(str(uid)) else local
+    if uid in store:
+        return False
+    store.add(uid)
+    return True
+
+
+def _codex_collect_file_change(record, item, out, seen, local):
+    """Add the files a completed `FileChange` item edited, with line counts.
+
+    Newer Codex logs every applied patch, whether made directly or from
+    inside `exec`, as an `item_completed` event with a `FileChange` item:
+    `changes` maps each path to an `add` (with `content`), an `update` (with
+    a `unified_diff`), or a `delete`. Older rollouts don't have these items,
+    so their edits go uncounted.
+    """
+    if item.get("status") not in (None, "completed"):
+        return
+    if not _codex_first_sight(item.get("id"), seen, local):
+        return
+    dt = _parse_ts(record.get("timestamp"))
+    changes = item.get("changes")
+    if dt is None or not isinstance(changes, dict):
+        return
+    for path, change in changes.items():
+        if not isinstance(change, dict):
+            continue
+        kind = change.get("type")
+        if kind == "add":
+            added, deleted = _count_lines(change.get("content")), 0
+        elif kind == "delete":
+            added, deleted = 0, _count_lines(change.get("content"))
+        else:
+            diff = change.get("unified_diff")
+            lines = diff.splitlines() if isinstance(diff, str) else []
+            added, deleted = _diff_counts(lines)
+        out.append({"ts": dt, "path": change.get("move_path") or path,
+                    "added": added, "deleted": deleted})
+
+
+def _codex_is_subagent(meta):
+    """True for a rollout a subagent wrote (`source: {"subagent": ...}`)."""
+    source = meta.get("source")
+    return isinstance(source, dict) and "subagent" in source
+
+
+def _codex_latency(payload, dt):
+    """One latency sample from a `task_complete` event, dated by when the
+    turn started (`started_at`, else the end minus its duration), or None."""
+    turn = payload.get("duration_ms")
+    first = payload.get("time_to_first_token_ms")
+    turn = turn / 1000 if isinstance(turn, (int, float)) and turn >= 0 else None
+    first = first / 1000 if isinstance(first, (int, float)) and first >= 0 else None
+    if turn is None and first is None:
+        return None
+    started = payload.get("started_at")
+    if isinstance(started, (int, float)):
+        start = datetime.fromtimestamp(started, timezone.utc)
+    else:
+        start = dt - timedelta(seconds=turn or 0)
+    return {"ts": start, "turn": turn, "first": first}
+
+
+def _codex_scan_file(path, tools=None, skills=None, extras=None, seen=None):
     """Return (cwd, [activity], [token events], [prompts]) for one rollout.
 
     Activity is the prompts plus every tool result (`function_call_output`,
@@ -1079,8 +1732,42 @@ def _codex_scan_file(path, tools=None, skills=None):
     The model is not in `session_meta` (which only names the provider) — it
     rides on `turn_context`, so each turn is attributed to the most recent one.
 
-    Collect tool calls and skill uses only when requested.
+    Collect tool calls and skill uses only when requested, and the extra
+    reports named in `extras`:
+
+      files    `FileChange` items (`_codex_collect_file_change`)
+      context  the prompt size of each response (`last_token_usage`, cached
+               input included) against `model_context_window`, and each
+               `compacted` record, credited with the last size seen before it
+      latency  `task_complete` events, which carry `duration_ms` and, in
+               newer rollouts, `time_to_first_token_ms`
+      agents   nothing: Codex subagents aren't read, see `summarize_agents`
+
+    Context and latency describe the main thread, so a subagent's rollout
+    adds nothing to either. Its edits still count.
+
+    A forked or subagent rollout starts with a copy of its parent's turns,
+    re-stamped with new timestamps. The copies keep the parent's turn ids, so
+    a turn whose `task_started` id was already seen in another rollout is a
+    copy, and nothing in it reaches an extra report. (`session_meta`'s
+    `subagent_history_start_ordinal` is no help: it is usually one past the
+    rollout's last record.) Edits and turns are also deduplicated on their
+    own ids. `seen` holds these ids and a scan shares it between files.
     """
+    extras = extras or {}
+    files_out = extras.get("files")
+    context_out = extras.get("context")
+    latency_out = extras.get("latency")
+    seen = {} if seen is None else seen
+    seen_changes = seen.setdefault("changes", set())
+    seen_turns = seen.setdefault("turns", set())
+    seen_started = seen.setdefault("started", set())
+    local_ids = set()
+    local_started = set()
+    meta = None
+    copied = False  # inside a turn copied from the parent's rollout
+    main_thread = True
+    last_context = None
     cwd = None
     canonical = []
     items = []
@@ -1104,6 +1791,13 @@ def _codex_scan_file(path, tools=None, skills=None):
                     continue
                 t = d.get("type")
                 payload = d.get("payload") or {}
+                if t == "session_meta" and meta is None:
+                    meta = payload
+                    main_thread = not _codex_is_subagent(meta)
+                elif t == "event_msg" and payload.get("type") == "task_started":
+                    copied = not _codex_first_sight(payload.get("turn_id"),
+                                                    seen_started, local_started)
+                own = not copied
                 if skill_log is not None and t == "response_item":
                     # Older logs may have prompts but no turn context.
                     skill_log.collect(d, payload, turn or len(canonical) or len(items))
@@ -1132,6 +1826,40 @@ def _codex_scan_file(path, tools=None, skills=None):
                     event = _codex_token_event(d, payload, running, model)
                     if event:
                         events.append(event)
+                    # Only a fresh count (the cumulative total rose) carries
+                    # this response's own last_token_usage.
+                    if event and context_out is not None and own and main_thread:
+                        info = payload.get("info") or {}
+                        size = (info.get("last_token_usage") or {}).get("input_tokens")
+                        if isinstance(size, int):
+                            window = info.get("model_context_window")
+                            context_out.append({
+                                "ts": event["ts"], "kind": "response",
+                                "tokens": size,
+                                "window": window if isinstance(window, int) else None})
+                            last_context = size
+                elif t == "event_msg" and payload.get("type") == "item_completed":
+                    item = payload.get("item") or {}
+                    if (files_out is not None and own
+                            and item.get("type") == "FileChange"):
+                        _codex_collect_file_change(d, item, files_out,
+                                                   seen_changes, local_ids)
+                elif t == "event_msg" and payload.get("type") == "task_complete":
+                    dt = _parse_ts(d.get("timestamp"))
+                    if (latency_out is not None and dt is not None and own
+                            and main_thread
+                            and _codex_first_sight(payload.get("turn_id"),
+                                                   seen_turns, local_ids)):
+                        sample = _codex_latency(payload, dt)
+                        if sample:
+                            latency_out.append(sample)
+                elif (t == "compacted" and context_out is not None and own
+                      and main_thread):
+                    dt = _parse_ts(d.get("timestamp"))
+                    if dt:
+                        context_out.append({"ts": dt, "kind": "compaction",
+                                            "trigger": None,
+                                            "pre_tokens": last_context})
                 elif (t == "response_item"
                       and payload.get("type") == "message"
                       and payload.get("role") == "user"):
@@ -1157,16 +1885,19 @@ def _codex_scan_file(path, tools=None, skills=None):
     return cwd, sorted(prompts + tool_outputs), events, prompts
 
 
-def codex_scan_single(project_path, tools=None, skills=None):
+def codex_scan_single(project_path, tools=None, skills=None, extras=None):
     abs_path = os.path.abspath(os.path.expanduser(project_path))
     matched = 0
     timestamps = []
     events = []
     human = []
+    seen = {}  # edits and turns, deduplicated across rollouts
     for f in _codex_files():
         calls = None if tools is None else []
         uses = None if skills is None else []
-        cwd, file_ts, file_events, file_human = _codex_scan_file(f, calls, uses)
+        found = _new_found(extras)
+        cwd, file_ts, file_events, file_human = _codex_scan_file(f, calls, uses,
+                                                                 found, seen)
         if cwd == abs_path:
             matched += 1
             timestamps.extend(file_ts)
@@ -1176,6 +1907,8 @@ def codex_scan_single(project_path, tools=None, skills=None):
                 tools.extend(calls)
             if uses:
                 skills.extend(uses)
+            for name, records in (found or {}).items():
+                extras[name].extend(records)
     if not matched:
         return None, 0, [], [], []
     return abs_path, matched, sorted(timestamps), events, sorted(human)
@@ -1186,14 +1919,17 @@ def codex_single(project_path):
     return label, count, ts, human
 
 
-def codex_scan(tools=None, skills=None):
+def codex_scan(tools=None, skills=None, extras=None):
     ts_groups = defaultdict(list)
     event_groups = defaultdict(list)
     human_groups = defaultdict(list)
+    seen = {}  # edits and turns, deduplicated across rollouts
     for f in _codex_files():
         calls = None if tools is None else []
         uses = None if skills is None else []
-        cwd, file_ts, file_events, file_human = _codex_scan_file(f, calls, uses)
+        found = _new_found(extras)
+        cwd, file_ts, file_events, file_human = _codex_scan_file(f, calls, uses,
+                                                                 found, seen)
         if cwd and file_ts:
             ts_groups[cwd].extend(file_ts)
             event_groups[cwd].extend(file_events)
@@ -1202,6 +1938,7 @@ def codex_scan(tools=None, skills=None):
                 tools[cwd].extend(calls)
             if uses:
                 skills[cwd].extend(uses)
+            _keep_found(extras, cwd, found)
     return [(cwd, sorted(ts), event_groups[cwd], sorted(human_groups[cwd]))
             for cwd, ts in ts_groups.items()]
 
@@ -1273,9 +2010,11 @@ def _merge_scans(*scans):
             for label, ts in ts_groups.items()]
 
 
-def both_scan_single(project_path, tools=None, skills=None):
-    _, c_count, c_ts, c_events, c_human = claude_scan_single(project_path, tools, skills)
-    _, x_count, x_ts, x_events, x_human = codex_scan_single(project_path, tools, skills)
+def both_scan_single(project_path, tools=None, skills=None, extras=None):
+    _, c_count, c_ts, c_events, c_human = claude_scan_single(
+        project_path, tools, skills, extras)
+    _, x_count, x_ts, x_events, x_human = codex_scan_single(
+        project_path, tools, skills, extras)
     count = c_count + x_count
     if count == 0:
         return None, 0, [], [], []
@@ -1288,8 +2027,9 @@ def both_single(project_path):
     return label, count, ts, human
 
 
-def both_scan(tools=None, skills=None):
-    return _merge_scans(claude_scan(tools, skills), codex_scan(tools, skills))
+def both_scan(tools=None, skills=None, extras=None):
+    return _merge_scans(claude_scan(tools, skills, extras),
+                        codex_scan(tools, skills, extras))
 
 
 def both_all():
@@ -1323,7 +2063,9 @@ def both_list():
 # timing-only views, and are what the plain commands read.
 #
 # Both also take optional `tools` and `skills` collectors: a list for
-# `scan_single`, a defaultdict(list) keyed by project label for `scan`.
+# `scan_single`, a defaultdict(list) keyed by project label for `scan`. And an
+# optional `extras` dict from report name (`EXTRAS`) to the same kind of
+# collector.
 PROVIDERS = {
     "claude": {
         "single": claude_single,
@@ -1371,7 +2113,7 @@ TOOL_TABLE_WIDTH = 74
 SKILL_TABLE_WIDTH = 80
 
 
-def _day_keys(daily, token_days, tool_days=(), skill_days=()):
+def _day_keys(daily, token_days, tool_days=(), skill_days=(), extra_days=None):
     """Every day either bucket knows about, in order.
 
     A response can complete after midnight, past the last prompt that defines
@@ -1379,19 +2121,22 @@ def _day_keys(daily, token_days, tool_days=(), skill_days=()):
     minutes. The same goes for tools and skills. Taking the union keeps the per-day
     rows summing to the totals.
     """
-    return sorted(set(daily) | set(token_days) | set(tool_days)
-                  | set(skill_days))
+    days = set(daily) | set(token_days) | set(tool_days) | set(skill_days)
+    for buckets in (extra_days or {}).values():
+        days |= set(buckets)
+    return sorted(days)
 
 
-def _load_projects(provider, show_tokens, tools=None, skills=None):
+def _load_projects(provider, show_tokens, tools=None, skills=None, extras=None):
     """[(label, activity, events, human)] for every project of a provider.
 
     Reads the token-aware backend only when tokens were asked for; the plain
     backend is the same scan without usage, so `events` is empty. When `tools`
-    or `skills` (a defaultdict(list)) is given, it is filled per label.
+    or `skills` (a defaultdict(list)) is given, it is filled per label, and
+    so is each collector in `extras`.
     """
-    if tools is not None or skills is not None:
-        return PROVIDERS[provider]["scan"](tools, skills)
+    if tools is not None or skills is not None or extras:
+        return PROVIDERS[provider]["scan"](tools, skills, extras)
     if show_tokens:
         return PROVIDERS[provider]["scan"]()
     return [(label, ts, [], human)
@@ -1417,7 +2162,7 @@ def _human_per_session(sessions, human):
 
 
 def _day_entry(day, daily, prompts_per_day, human_per_day, token_days,
-               show_tokens, tool_days=None, skill_days=None):
+               show_tokens, tool_days=None, skill_days=None, extra_days=None):
     """One JSON day bucket, with tokens, tools and skills when collected.
 
     `prompts` keeps its original meaning (every user-role record, tool results
@@ -1434,6 +2179,8 @@ def _day_entry(day, daily, prompts_per_day, human_per_day, token_days,
         entry["tools"] = tool_days.get(day) or summarize_tools([])
     if skill_days is not None:
         entry["skills"] = skill_days.get(day) or summarize_skills([])
+    for name, buckets in (extra_days or {}).items():
+        entry[name] = buckets.get(day, buckets.empty)
     return entry
 
 
@@ -1484,6 +2231,9 @@ def _fmt_tool_line(summary):
         line += f" · {summary['errors']:,} {noun}"
         if any(t["errors"] is None for t in summary["by_tool"]):
             line += " (Claude only)"
+    if summary.get("retries"):
+        noun = "retry" if summary["retries"] == 1 else "retries"
+        line += f" · {summary['retries']:,} {noun}"
     return line
 
 
@@ -1540,16 +2290,21 @@ def _print_skill_table(provider, summary):
 
 
 def analyze_single(provider, project_path, idle_threshold, since, until, as_json,
-                   show_tokens=False, show_tools=False, show_skills=False):
+                   show_tokens=False, show_tools=False, show_skills=False,
+                   extras=()):
     calls = []
     uses = []
-    if show_tools or show_skills:
+    found = {name: [] for name in extras}
+    if show_tools or show_skills or extras:
         label, count, timestamps, events, human = \
             PROVIDERS[provider]["scan_single"](project_path, calls if show_tools else None,
-                                               uses if show_skills else None)
+                                               uses if show_skills else None,
+                                               found or None)
         events = _filter_events(events, since, until)
         calls = _filter_events(calls, since, until)
         uses = _filter_events(uses, since, until)
+        found = {name: _filter_events(records, since, until)
+                 for name, records in found.items()}
     elif show_tokens:
         label, count, timestamps, events, human = \
             PROVIDERS[provider]["scan_single"](project_path)
@@ -1603,6 +2358,11 @@ def analyze_single(provider, project_path, idle_threshold, since, until, as_json
     tool_days = tools_by_day(calls) if show_tools else None
     skill_summary = summarize_skills(uses, provider=provider) if show_skills else None
     skill_days = skills_by_day(uses, provider=provider) if show_skills else None
+    extra_ctx = {"provider": provider, "by_file": True,
+                 "root": os.path.abspath(os.path.expanduser(project_path))}
+    extra_summary = _summarize_extras(found, extra_ctx)
+    extra_days = {name: extra_by_day(name, records, extra_ctx)
+                  for name, records in found.items()}
 
     if as_json:
         payload = {
@@ -1623,9 +2383,10 @@ def analyze_single(provider, project_path, idle_threshold, since, until, as_json
             "total_minutes": round(total_minutes, 2),
             "days": [
                 _day_entry(day, daily, prompts_per_day, human_per_day,
-                           token_days, show_tokens, tool_days, skill_days)
+                           token_days, show_tokens, tool_days, skill_days,
+                           extra_days)
                 for day in _day_keys(daily, token_days, tool_days or (),
-                                     skill_days or ())
+                                     skill_days or (), extra_days)
             ],
         }
         if show_tokens:
@@ -1634,6 +2395,7 @@ def analyze_single(provider, project_path, idle_threshold, since, until, as_json
             payload["tools"] = tool_summary
         if show_skills:
             payload["skills"] = skill_summary
+        payload.update(extra_summary)
         _print_json(payload)
         return
 
@@ -1656,6 +2418,7 @@ def analyze_single(provider, project_path, idle_threshold, since, until, as_json
         print(f"  Tools   : {_fmt_tool_line(tool_summary)}")
     if show_skills:
         print(f"  Skills  : {_fmt_skill_line(provider, skill_summary)}")
+    _print_extra_lines(extra_summary, provider)
     print("=" * 52)
 
     token_col = f" {'TOKENS':>9}" if show_tokens else ""
@@ -1683,14 +2446,19 @@ def analyze_single(provider, project_path, idle_threshold, since, until, as_json
         _print_tool_table(tool_summary)
     if show_skills:
         _print_skill_table(provider, skill_summary)
+    _print_extra_tables(extra_summary, provider)
     print()
 
 
 def analyze_all(provider, idle_threshold, since, until, as_json,
-                show_tokens=False, show_tools=False, show_skills=False):
+                show_tokens=False, show_tools=False, show_skills=False,
+                extras=()):
     tools = defaultdict(list) if show_tools else None
     skills = defaultdict(list) if show_skills else None
-    projects = _load_projects(provider, show_tokens, tools, skills)
+    collected = {name: defaultdict(list) for name in extras}
+    projects = _load_projects(provider, show_tokens, tools, skills, collected)
+    extra_ctx = {"provider": provider}
+    all_found = {name: [] for name in extras}
 
     rows = []
     all_events = []
@@ -1709,6 +2477,8 @@ def analyze_all(provider, idle_threshold, since, until, as_json,
         events = _filter_events(events, since, until)
         calls = _filter_events(tools[label], since, until) if show_tools else []
         uses = _filter_events(skills[label], since, until) if show_skills else []
+        found = {name: _filter_events(collected[name][label], since, until)
+                 for name in extras}
         daily, sessions = compute_active_hours(timestamps, idle_threshold)
         total_minutes = sum(daily.values())
         rows.append({
@@ -1720,10 +2490,13 @@ def analyze_all(provider, idle_threshold, since, until, as_json,
             "tokens": summarize_tokens(events) if show_tokens else None,
             "tools": summarize_tools(calls) if show_tools else None,
             "skills": summarize_skills(uses, provider=provider) if show_skills else None,
+            "extras": _summarize_extras(found, extra_ctx),
         })
         all_events.extend(events)
         all_calls.extend(calls)
         all_uses.extend(uses)
+        for name, records in found.items():
+            all_found[name].extend(records)
         grand_minutes += total_minutes
         grand_prompts += len(timestamps)
         grand_human += len(human)
@@ -1745,6 +2518,7 @@ def analyze_all(provider, idle_threshold, since, until, as_json,
     grand_tokens = summarize_tokens(all_events) if show_tokens else None
     grand_tools = summarize_tools(all_calls) if show_tools else None
     grand_skills = summarize_skills(all_uses, provider=provider) if show_skills else None
+    grand_extras = _summarize_extras(all_found, extra_ctx)
 
     if as_json:
         projects_json = []
@@ -1760,6 +2534,7 @@ def analyze_all(provider, idle_threshold, since, until, as_json,
                 entry["tools"] = r["tools"]
             if show_skills:
                 entry["skills"] = r["skills"]
+            entry.update(r["extras"])
             projects_json.append(entry)
         totals = {
             "projects": len(rows),
@@ -1774,6 +2549,7 @@ def analyze_all(provider, idle_threshold, since, until, as_json,
             totals["tools"] = grand_tools
         if show_skills:
             totals["skills"] = grand_skills
+        totals.update(grand_extras)
         _print_json({
             "provider": provider,
             "idle_threshold_min": idle_threshold,
@@ -1800,6 +2576,7 @@ def analyze_all(provider, idle_threshold, since, until, as_json,
         print(f"  Tools   : {_fmt_tool_line(grand_tools)}")
     if show_skills:
         print(f"  Skills  : {_fmt_skill_line(provider, grand_skills)}")
+    _print_extra_lines(grand_extras, provider)
     print("=" * width)
     print()
 
@@ -1842,6 +2619,7 @@ def analyze_all(provider, idle_threshold, since, until, as_json,
         _print_tool_table(grand_tools)
     if show_skills:
         _print_skill_table(provider, grand_skills)
+    _print_extra_tables(grand_extras, provider)
     print()
 
 
@@ -1860,11 +2638,14 @@ def _period_window(period):
 
 
 def analyze_summary(provider, period, idle_threshold, as_json, show_tokens=False,
-                    show_tools=False, show_skills=False):
+                    show_tools=False, show_skills=False, extras=()):
     since, until, title = _period_window(period)
     tools = defaultdict(list) if show_tools else None
     skills = defaultdict(list) if show_skills else None
-    projects = _load_projects(provider, show_tokens, tools, skills)
+    collected = {name: defaultdict(list) for name in extras}
+    projects = _load_projects(provider, show_tokens, tools, skills, collected)
+    extra_ctx = {"provider": provider}
+    all_found = {name: [] for name in extras}
 
     rows = []
     all_events = []
@@ -1886,6 +2667,8 @@ def analyze_summary(provider, period, idle_threshold, as_json, show_tokens=False
         events = _filter_events(events, since, until)
         calls = _filter_events(tools[label], since, until) if show_tools else []
         uses = _filter_events(skills[label], since, until) if show_skills else []
+        found = {name: _filter_events(collected[name][label], since, until)
+                 for name in extras}
         daily, sessions = compute_active_hours(timestamps, idle_threshold)
         rows.append({
             "label": label,
@@ -1896,10 +2679,13 @@ def analyze_summary(provider, period, idle_threshold, as_json, show_tokens=False
             "tokens": summarize_tokens(events) if show_tokens else None,
             "tools": summarize_tools(calls) if show_tools else None,
             "skills": summarize_skills(uses, provider=provider) if show_skills else None,
+            "extras": _summarize_extras(found, extra_ctx),
         })
         all_events.extend(events)
         all_calls.extend(calls)
         all_uses.extend(uses)
+        for name, records in found.items():
+            all_found[name].extend(records)
         for day, mins in daily.items():
             combined_daily[day] += mins
         for ts in timestamps:
@@ -1915,9 +2701,12 @@ def analyze_summary(provider, period, idle_threshold, as_json, show_tokens=False
     grand_tokens = summarize_tokens(all_events) if show_tokens else None
     grand_tools = summarize_tools(all_calls) if show_tools else None
     grand_skills = summarize_skills(all_uses, provider=provider) if show_skills else None
+    grand_extras = _summarize_extras(all_found, extra_ctx)
     token_days = tokens_by_day(all_events) if show_tokens else {}
     tool_days = tools_by_day(all_calls) if show_tools else None
     skill_days = skills_by_day(all_uses, provider=provider) if show_skills else None
+    extra_days = {name: extra_by_day(name, records, extra_ctx)
+                  for name, records in all_found.items()}
 
     if as_json:
         projects_json = []
@@ -1933,6 +2722,7 @@ def analyze_summary(provider, period, idle_threshold, as_json, show_tokens=False
                 entry["tools"] = r["tools"]
             if show_skills:
                 entry["skills"] = r["skills"]
+            entry.update(r["extras"])
             projects_json.append(entry)
         totals = {
             "projects": len(rows),
@@ -1947,6 +2737,7 @@ def analyze_summary(provider, period, idle_threshold, as_json, show_tokens=False
             totals["tools"] = grand_tools
         if show_skills:
             totals["skills"] = grand_skills
+        totals.update(grand_extras)
         _print_json({
             "provider": provider,
             "period": period,
@@ -1956,9 +2747,10 @@ def analyze_summary(provider, period, idle_threshold, as_json, show_tokens=False
             "projects": projects_json,
             "days": [
                 _day_entry(day, combined_daily, prompts_per_day, human_per_day,
-                           token_days, show_tokens, tool_days, skill_days)
+                           token_days, show_tokens, tool_days, skill_days,
+                           extra_days)
                 for day in _day_keys(combined_daily, token_days, tool_days or (),
-                                     skill_days or ())
+                                     skill_days or (), extra_days)
             ],
             "totals": totals,
         })
@@ -1985,6 +2777,7 @@ def analyze_summary(provider, period, idle_threshold, as_json, show_tokens=False
         print(f"  Tools    : {_fmt_tool_line(grand_tools)}")
     if show_skills:
         print(f"  Skills   : {_fmt_skill_line(provider, grand_skills)}")
+    _print_extra_lines(grand_extras, provider, width=9)
     print("=" * width)
     print()
 
@@ -2032,11 +2825,13 @@ def analyze_summary(provider, period, idle_threshold, as_json, show_tokens=False
         _print_tool_table(grand_tools)
     if show_skills:
         _print_skill_table(provider, grand_skills)
+    _print_extra_tables(grand_extras, provider)
     print()
 
 
 def export_data(provider, idle_threshold, since, until, detail, anonymize,
-                show_tokens=False, show_tools=False, show_skills=False):
+                show_tokens=False, show_tools=False, show_skills=False,
+                extras=()):
     """Emit one versioned JSON bundle of every project for external tools.
 
     Always writes JSON to stdout. `detail` selects granularity:
@@ -2065,6 +2860,11 @@ def export_data(provider, idle_threshold, since, until, detail, anonymize,
     that meaning for existing consumers. Wherever it appears (totals, daily,
     sessions, by_provider, and the raw timestamp list) a `human_prompts`
     sibling carries the messages a person actually sent. Also additive.
+
+    `extras` names the extra reports (`EXTRAS`: files, context, latency,
+    agents). Each adds a block of that name in the same places as `tools`,
+    plus a top-level flag. Only a project's `files` block lists files, with
+    paths relative to the project, or hashed when anonymized.
     """
     out_projects = []
     by_provider = {}
@@ -2075,12 +2875,16 @@ def export_data(provider, idle_threshold, since, until, detail, anonymize,
     grand_events = []
     grand_calls = []
     grand_uses = []
+    grand_found = {name: [] for name in extras}
     name_counter = 0
 
     for prov in _provider_names(provider):
         tools = defaultdict(list) if show_tools else None
         skills = defaultdict(list) if show_skills else None
-        projects = _load_projects(prov, show_tokens, tools, skills)
+        collected = {name: defaultdict(list) for name in extras}
+        projects = _load_projects(prov, show_tokens, tools, skills, collected)
+        prov_ctx = {"provider": prov}
+        p_found = {name: [] for name in extras}
         p_minutes = 0.0
         p_prompts = 0
         p_human = 0
@@ -2100,6 +2904,12 @@ def export_data(provider, idle_threshold, since, until, detail, anonymize,
                      if show_tools else [])
             uses = (_filter_events(skills[label], since, until)
                     if show_skills else [])
+            found = {name: _filter_events(collected[name][label], since, until)
+                     for name in extras}
+            proj_ctx = {"provider": prov, "root": label, "anonymize": anonymize,
+                        "by_file": True}
+            extra_days = {name: extra_by_day(name, records, proj_ctx)
+                          for name, records in found.items()}
             daily, _ = compute_active_hours(timestamps, idle_threshold)
             sessions = group_sessions(timestamps, idle_threshold)
             total_minutes = sum(daily.values())
@@ -2127,9 +2937,10 @@ def export_data(provider, idle_threshold, since, until, detail, anonymize,
                 },
                 "daily": [
                     _day_entry(day, daily, prompts_per_day, human_per_day,
-                               token_days, show_tokens, tool_days, skill_days)
+                               token_days, show_tokens, tool_days, skill_days,
+                               extra_days)
                     for day in _day_keys(daily, token_days, tool_days or (),
-                                         skill_days or ())
+                                         skill_days or (), extra_days)
                 ],
             }
             if show_tokens:
@@ -2138,6 +2949,7 @@ def export_data(provider, idle_threshold, since, until, detail, anonymize,
                 proj["tools"] = summarize_tools(calls)
             if show_skills:
                 proj["skills"] = summarize_skills(uses, _epoch, prov)
+            proj.update(_summarize_extras(found, proj_ctx))
             if not anonymize:
                 proj["path"] = label
             if detail in ("sessions", "raw"):
@@ -2163,6 +2975,8 @@ def export_data(provider, idle_threshold, since, until, detail, anonymize,
             p_events.extend(events)
             p_calls.extend(calls)
             p_uses.extend(uses)
+            for name, records in found.items():
+                p_found[name].extend(records)
 
         if p_projects:
             by_provider[prov] = {
@@ -2178,6 +2992,7 @@ def export_data(provider, idle_threshold, since, until, detail, anonymize,
                 by_provider[prov]["tools"] = summarize_tools(p_calls)
             if show_skills:
                 by_provider[prov]["skills"] = summarize_skills(p_uses, _epoch, prov)
+            by_provider[prov].update(_summarize_extras(p_found, prov_ctx))
             grand_minutes += p_minutes
             grand_prompts += p_prompts
             grand_human += p_human
@@ -2185,6 +3000,8 @@ def export_data(provider, idle_threshold, since, until, detail, anonymize,
             grand_events.extend(p_events)
             grand_calls.extend(p_calls)
             grand_uses.extend(p_uses)
+            for name, records in p_found.items():
+                grand_found[name].extend(records)
 
     # Report the providers that actually contributed activity; fall back to the
     # requested set so a single-provider export is never emitted with an empty
@@ -2211,6 +3028,8 @@ def export_data(provider, idle_threshold, since, until, detail, anonymize,
         totals["tools"] = grand_tools
     if show_skills:
         totals["skills"] = grand_skills
+    grand_extras = _summarize_extras(grand_found, {"provider": provider_field})
+    totals.update(grand_extras)
 
     _print_json({
         "schema": "clockwork/v3",
@@ -2223,6 +3042,7 @@ def export_data(provider, idle_threshold, since, until, detail, anonymize,
         "tokens": show_tokens,
         "tools": show_tools,
         "skills": show_skills,
+        **{name: name in extras for name in EXTRA_NAMES},
         "daily_tz": "UTC",
         "since": _iso(since),
         "until": _iso(until),
@@ -2242,6 +3062,7 @@ def export_data(provider, idle_threshold, since, until, detail, anonymize,
         tags.append("tools")
     if show_skills:
         tags.append("skills")
+    tags.extend(extras)
     print(f"\n  ✓ export complete → {where}", file=sys.stderr)
     print(f"    {' · '.join(tags)}", file=sys.stderr)
     print(f"    {len(out_projects)} projects · {grand_human:,} prompts "
@@ -2256,6 +3077,9 @@ def export_data(provider, idle_threshold, since, until, detail, anonymize,
               f"{len(grand_tools['by_tool'])} tool(s)", file=sys.stderr)
     if show_skills:
         print(f"    skills: {_fmt_skill_line(provider_field, grand_skills)}",
+              file=sys.stderr)
+    for name, summary in grand_extras.items():
+        print(f"    {name}: {EXTRAS[name]['line'](summary, provider_field)}",
               file=sys.stderr)
 
 
@@ -2287,6 +3111,7 @@ def _parse_args(argv):
     opts = {"json": False, "since": None, "until": None,
             "detail": "raw", "anonymize": False, "tokens": False,
             "tools": False, "skills": False}
+    opts.update({name: False for name in EXTRA_NAMES})
     positionals = []
     i = 0
     while i < len(argv):
@@ -2301,6 +3126,12 @@ def _parse_args(argv):
             opts["tools"] = True
         elif a == "--skills":
             opts["skills"] = True
+        elif a[2:] in EXTRA_NAMES and a.startswith("--"):
+            opts[a[2:]] = True
+        elif a == "--all":
+            # Every opt-in report at once.
+            for name in ("tokens", "tools", "skills") + EXTRA_NAMES:
+                opts[name] = True
         elif a in ("--since", "--until", "--detail"):
             i += 1
             if i >= len(argv):
@@ -2366,22 +3197,23 @@ def main():
     except ValueError as e:
         _die(str(e))
 
+    extras = tuple(name for name in EXTRA_NAMES if opts[name])
     if target == "all":
         analyze_all(provider, idle_threshold, since, until, opts["json"],
-                    opts["tokens"], opts["tools"], opts["skills"])
+                    opts["tokens"], opts["tools"], opts["skills"], extras)
     elif target in ("today", "week"):
         analyze_summary(provider, target, idle_threshold, opts["json"],
-                        opts["tokens"], opts["tools"], opts["skills"])
+                        opts["tokens"], opts["tools"], opts["skills"], extras)
     elif target == "export":
         export_data(provider, idle_threshold, since, until,
                     opts["detail"], opts["anonymize"], opts["tokens"],
-                    opts["tools"], opts["skills"])
+                    opts["tools"], opts["skills"], extras)
     elif target == "list":
         list_projects(provider, opts["json"])
     else:
         analyze_single(provider, target, idle_threshold, since, until,
                        opts["json"], opts["tokens"], opts["tools"],
-                       opts["skills"])
+                       opts["skills"], extras)
 
 
 if __name__ == "__main__":
